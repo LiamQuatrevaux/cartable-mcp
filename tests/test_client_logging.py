@@ -23,7 +23,15 @@ async def test_get_token_logs_code_without_request_or_response_data(caplog):
     client._session.cookie_jar = object()
 
     with (
-        patch.object(EDClient, "check_response", new_callable=AsyncMock),
+        patch.object(
+            EDClient,
+            "check_response",
+            new_callable=AsyncMock,
+            return_value={
+                "code": 200,
+                "data": {"student": "private student name"},
+            },
+        ),
         caplog.at_level(logging.DEBUG, logger="ecoledirecte_api.client"),
     ):
         await client.__get_token__("private login payload")

@@ -18,7 +18,7 @@ from ecoledirecte_api.codec import clean
 from ..runtime import get_session
 from ..validation import require_text
 
-_PATH_RE = re.compile(r"^/[A-Za-z0-9_./{}-]+\.awp$")
+_PATH_RE = re.compile(r"^/[A-Za-z0-9_/-]+\.awp$")
 _PATH_MAX = 200
 _DENIED_PREFIXES = (
     "/login.awp",
@@ -118,11 +118,12 @@ def is_allowed_path(path: str) -> bool:
     """Only simple .awp paths are accepted, never auth or upload routes."""
     if not path.startswith("/") or len(path) > _PATH_MAX:
         return False
-    if ".." in path or "//" in path or "\\" in path:
+    if ".." in path or "//" in path or "\\" in path or "/." in path:
         return False
-    if any(path.startswith(prefix) for prefix in _DENIED_PREFIXES):
+    if not _PATH_RE.fullmatch(path):
         return False
-    return bool(_PATH_RE.fullmatch(path))
+    lowered = path.lower()
+    return not any(lowered.startswith(prefix) for prefix in _DENIED_PREFIXES)
 
 
 def register(server: MCPServer) -> None:

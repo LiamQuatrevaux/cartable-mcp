@@ -9,11 +9,13 @@ from __future__ import annotations
 import re
 from datetime import date as date_type
 
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_YEAR_RE = re.compile(r"^\d{4}-\d{4}$")
+_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_YEAR_RE = re.compile(r"^[0-9]{4}-[0-9]{4}$")
 _NUMERIC_ID_RE = re.compile(r"^[0-9]{1,20}$")
 _TOKEN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CONTROL_RE = re.compile(
+    r"[\x00-\x1f\x7f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+)
 
 
 def require_date(value: str, field: str = "date") -> str:

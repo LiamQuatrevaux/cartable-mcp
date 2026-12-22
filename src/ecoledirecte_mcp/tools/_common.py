@@ -16,7 +16,7 @@ from ecoledirecte_api.exceptions import QCMChallengeRequired
 from ..downloads import save_download
 from ..runtime import get_session
 from ..session import EdSession
-from ..validation import require_year
+from ..validation import require_numeric_id, require_year
 
 T = TypeVar("T")
 
@@ -77,7 +77,7 @@ def class_id_for(sid: str) -> str:
             if isinstance(profile, dict) and isinstance(profile.get("classe"), dict):
                 value = profile["classe"].get("id")
                 if value is not None:
-                    return str(value)
+                    return require_numeric_id(str(value), "classe_id")
     raise ValueError(
         "Classe inconnue pour cet élève : passe classe_id explicitement."
     )

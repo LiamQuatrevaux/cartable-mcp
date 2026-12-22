@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 from pathlib import Path
 
@@ -27,6 +28,34 @@ def test_exception_redacts_password():
 
     assert "s3cret!" not in str(exception)
     assert "***" in str(exception)
+
+
+def test_exception_redacts_password_with_apostrophe_and_mfa_tokens():
+    exception = LoginException(
+        path="/login.awp",
+        payload=(
+            'data={"identifiant":"eleve","motdepasse":"p%40ss\'word",'
+            '"cn":"cn-secret","cv":"cv-secret"}'
+        ),
+    )
+
+    text = str(exception)
+    assert "word" not in text
+    assert "cn-secret" not in text
+    assert "cv-secret" not in text
+    assert "eleve" not in text
+    assert "***" in text
+
+
+def test_exception_redacts_bearer_authorization():
+    exception = LoginException(
+        path="/eleves/1/notes.awp",
+        message="Authorization: Bearer abc.def-123",
+    )
+
+    text = str(exception)
+    assert "abc.def-123" not in text
+    assert "Bearer ***" in text
 
 
 def test_exception_redacts_token_in_dict_message():
@@ -167,6 +196,50 @@ def test_raw_query_denylist():
     assert not is_allowed_path("/telechargement.awp")
     assert not is_allowed_path("/eleves/../../login.awp")
     assert not is_allowed_path("https://evil.example/x.awp")
+    assert not is_allowed_path("/./login.awp")
+    assert not is_allowed_path("/./televersement.awp")
+    assert not is_allowed_path("/Login.awp")
+    assert not is_allowed_path("/Connexion/doubleauth.awp")
+    assert not is_allowed_path("/telechargement.awp?x=1")
+
+
+def test_read_only_client_refuses_auth_routes() -> None:
+    client = EDClient("u", "p", {}, read_only=True)
+
+    for path in (
+        "/./login.awp",
+        "/connexion/doubleauth.awp",
+        "/Login.awp",
+        "/renewtoken.awp",
+        "/telechargement.awp",
+    ):
+        with pytest.raises(ReadOnlyViolation):
+            client._enforce_read_only({"verbe": "get"}, path)
+
+
+def test_read_only_client_detects_smuggled_and_nested_verbes() -> None:
+    client = EDClient("u", "p", {}, read_only=True)
+
+    with pytest.raises(ReadOnlyViolation):
+        client._enforce_read_only(
+            {"verbe": "get"},
+            "/eleves/1/notes.awp",
+            'data={"x":"a&verbe=post&y="}',
+        )
+    with pytest.raises(ReadOnlyViolation):
+        client._enforce_read_only(
+            {"verbe": "get"}, "/eleves/1/notes.awp", {"Verbe": "post"}
+        )
+    with pytest.raises(ReadOnlyViolation):
+        client._enforce_read_only(
+            {"verbe": "get"}, "/eleves/1/notes.awp", {"x": {"verbe": "post"}}
+        )
+    with pytest.raises(ReadOnlyViolation):
+        client._enforce_read_only(
+            {"verbe": "get"}, "/eleves/1/notes.awp", 'data=["x"]'
+        )
+    with pytest.raises(ReadOnlyViolation):
+        client._enforce_read_only({"VERBE": "post"}, "/eleves/1/notes.awp")
 
 
 def test_read_only_client_refuses_write_verbe_in_body() -> None:
@@ -187,6 +260,41 @@ def test_read_only_client_refuses_write_verbe_in_body() -> None:
     client._enforce_read_only(
         {"verbe": "get"}, "/eleves/1/notes.awp", 'data={"anneeScolaire": "x"}'
     )
+
+
+def test_save_qcm_ignores_pending_proposition_lists(tmp_path: Path) -> None:
+    path = tmp_path / "qcm.json"
+    save_qcm(path, {"Q1": ["A"], "Q2": ["A", "B", "C"]})
+
+    assert json.loads(path.read_text(encoding="utf-8")) == {"Q1": ["A"]}
+
+
+def test_api_url_requires_https(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ED_API_URL", "http://api.example.org/v3")
+
+    with pytest.raises(ConfigError, match="https"):
+        Settings.from_env()
+
+
+def test_workspace_postits_rejects_non_numeric_id(tmp_path: Path) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from ecoledirecte_mcp.server import build_server
+
+    server = build_server(
+        Settings(
+            username="u",
+            password="p",
+            qcm_file=tmp_path / "qcm.json",
+            session_file=tmp_path / "session.json",
+            download_dir=tmp_path / "dl",
+        )
+    )
+
+    with pytest.raises(ToolError, match="identifiant numérique"):
+        asyncio.run(
+            server.call_tool("ed_list_workspace_postits", {"espace_id": "../x"})
+        )
 
 
 def test_save_qcm_creates_private_file(tmp_path: Path) -> None:

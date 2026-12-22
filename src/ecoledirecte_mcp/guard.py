@@ -21,8 +21,9 @@ from typing import Any, TypeVar, cast
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
-from ecoledirecte_api.exceptions import EcoleDirecteException
+from ecoledirecte_api.exceptions import BaseEcoleDirecteException
 
 from .session import AuthRequired, SessionLimitError
 
@@ -30,6 +31,20 @@ LOGGER = logging.getLogger(__name__)
 
 F = TypeVar("F", bound=Callable[..., Any])
 ToolFunc = Callable[..., Coroutine[Any, Any, Any]]
+
+_SIDE_EFFECT_TOOLS = frozenset(
+    {
+        "ed_login",
+        "ed_logout",
+        "ed_submit_qcm",
+        "ed_select_account",
+        "ed_get_context",
+        "ed_get_message",
+        "ed_download_message_attachment",
+        "ed_download_document",
+        "ed_download_cloud_file",
+    }
+)
 
 
 def _first_leaf(exc: BaseException) -> BaseException:
@@ -46,7 +61,7 @@ def as_tool_error(exc: BaseException) -> ToolError | None:
         return exc
     if isinstance(exc, (AuthRequired, SessionLimitError)):
         return ToolError(str(exc).strip() or type(exc).__name__)
-    if isinstance(exc, EcoleDirecteException):
+    if isinstance(exc, BaseEcoleDirecteException):
         return ToolError(str(exc).strip() or type(exc).__name__)
     if isinstance(exc, (ValueError, TypeError)):
         return ToolError(str(exc).strip() or type(exc).__name__)
@@ -79,6 +94,13 @@ class CartableServer(MCPServer):
 
     def tool(self, *args: Any, **kwargs: Any) -> Any:
         """Register a tool, wrapping its body in :func:`guard`."""
+        name = kwargs.get("name")
+        if isinstance(name, str) and "annotations" not in kwargs:
+            kwargs["annotations"] = ToolAnnotations(
+                read_only_hint=name not in _SIDE_EFFECT_TOOLS,
+                destructive_hint=False,
+                open_world_hint=True,
+            )
         register = super().tool(*args, **kwargs)
 
         def decorator(func: F) -> F:

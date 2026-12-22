@@ -10,12 +10,13 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import posixpath
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from json import JSONDecodeError
 from types import TracebackType
 from typing import Any, Self, cast
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote
 
 import aiohttp.abc as _aiohttp_abc
 import backoff
@@ -46,6 +47,16 @@ LOGGER = logging.getLogger(__name__)
 
 JsonResponse = dict[str, Any]
 QuestionCallback = Callable[[dict[str, list[str]]], Awaitable[None]]
+
+_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_READ_ONLY_VERBES = frozenset({"get", "list"})
+_READ_ONLY_DENIED_PATH_PREFIXES = (
+    "/login.awp",
+    "/renewtoken.awp",
+    "/connexion/",
+    "/telechargement.awp",
+    "/televersement.awp",
+)
 
 
 async def relogin(invocation: Mapping[str, Any]) -> None:
@@ -182,6 +193,7 @@ class EDClient:
             params={"v": self.api_version, "gtk": 1},
             data=None,
             timeout=ClientTimeout(total=120),
+            allow_redirects=False,
         )
         if "GTK" in resp.cookies:
             session.headers.update({"x-gtk": resp.cookies["GTK"].value})
@@ -197,17 +209,20 @@ class EDClient:
             params={"v": self.api_version},
             data=payload,
             timeout=ClientTimeout(total=120),
+            allow_redirects=False,
         )
-        await self.check_response(
+        json_resp: Any = await self.check_response(
             response=response,
             path=f"{self.server_endpoint}/login.awp",
-            payload=payload,
+            payload="[redacted]",
             bypassMFA=True,
         )
-        json = await response.json(content_type=None)
-        LOGGER.debug("get_token response: code=%s", json.get("code"))
+        LOGGER.debug("get_token response: code=%s", json_resp.get("code"))
 
-        self.token = response.headers["x-token"]
+        new_token = response.headers.get("x-token")
+        if not new_token:
+            raise LoginException(message="Jeton absent de la réponse de connexion.")
+        self.token = new_token
         session.headers.update({"x-token": self.token})
 
         if "2FA-Token" in response.headers:
@@ -221,7 +236,7 @@ class EDClient:
             session.headers.pop("x-gtk")
 
         self.cookie_jar = session.cookie_jar
-        return json
+        return json_resp
 
     async def __get_qcm_connexion__(self) -> JsonResponse:
         """Obtenir le QCM donné lors d'une connexion à partir d'un nouvel appareil."""
@@ -231,6 +246,7 @@ class EDClient:
             params={"verbe": "get", "v": self.api_version},
             data="data={}",
             timeout=ClientTimeout(total=120),
+            allow_redirects=False,
         )
         try:
             json_resp = await response.json(content_type=None)
@@ -250,7 +266,10 @@ class EDClient:
             raise QCMException(message=json_resp)
 
         if "data" in json_resp:
-            self.token = response.headers["x-token"]
+            new_token = response.headers.get("x-token")
+            if not new_token:
+                raise QCMException(message="Jeton absent de la réponse QCM.")
+            self.token = new_token
             session.headers.update({"x-token": self.token})
             return cast(JsonResponse, json_resp["data"])
 
@@ -265,11 +284,15 @@ class EDClient:
             params={"verbe": "post", "v": self.api_version},
             data="data=" + json.dumps({"choix": proposition}),
             timeout=ClientTimeout(total=120),
+            allow_redirects=False,
         )
         json_resp = await response.json(content_type=None)
 
         if "data" in json_resp:
-            self.token = response.headers["x-token"]
+            new_token = response.headers.get("x-token")
+            if not new_token:
+                raise QCMException(message="Jeton absent de la réponse QCM.")
+            self.token = new_token
             session.headers.update({"x-token": self.token})
             return cast(JsonResponse, json_resp["data"])
         raise QCMException(message=json_resp)
@@ -366,10 +389,13 @@ class EDClient:
                             str(response),
                         )
                         # Si le quiz a été raté
-                        if not cn_et_cv:
+                        if not isinstance(cn_et_cv, Mapping) or not (
+                            cn_et_cv.get("cn") and cn_et_cv.get("cv")
+                        ):
+                            try_login -= 1
                             continue
-                        self.cn = cn_et_cv["cn"]
-                        self.cv = cn_et_cv["cv"]
+                        self.cn = str(cn_et_cv["cn"])
+                        self.cv = str(cn_et_cv["cv"])
                         break
                     rep = []
                     propositions = qcm["propositions"]
@@ -399,28 +425,18 @@ class EDClient:
                 + '", "motdepasse":"'
                 + self.encodeString(self.password)
                 + '", "isReLogin": false, "cn":"'
-                + self.cn
+                + self.encodeString(self.cn)
                 + '", "cv":"'
-                + self.cv
+                + self.encodeString(self.cv)
                 + '", "uuid": "", "fa": [{"cn": "'
-                + self.cn
+                + self.encodeString(self.cn)
                 + '", "cv": "'
-                + self.cv
+                + self.encodeString(self.cv)
                 + '"}]}'
             )
             LOGGER.debug("before __get_token__")
             return await self.__get_token__(payload)
         LOGGER.debug("Login failed...")
-
-    async def __get(self, path: str) -> Any:
-        """Make a GET request to the Ecole Directe API"""
-        if self._session is None:
-            await self.login()
-
-        response = await self._require_session().get(
-            f"{self.server_endpoint}{path}",
-        )
-        return await self.check_response(response=response, path=path)
 
     async def __post(
         self,
@@ -438,10 +454,38 @@ class EDClient:
             params=params,
             data=payload,
             timeout=ClientTimeout(total=self.timeout),
+            allow_redirects=False,
         )
         result = await self.check_response(response, path, params, payload)
         self._capture_tokens(response)
         return cast(JsonResponse, result)
+
+    @staticmethod
+    async def _read_body(response: ClientResponse, path: str) -> bytes:
+        """Read a response body with a strict memory cap."""
+        length = response.headers.get("Content-Length")
+        if (
+            isinstance(length, str)
+            and length.isdigit()
+            and int(length) > _MAX_RESPONSE_BYTES
+        ):
+            response.release()
+            raise EcoleDirecteException(
+                path=path,
+                message=f"Réponse trop volumineuse (> {_MAX_RESPONSE_BYTES} octets).",
+            )
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in response.content.iter_chunked(64 * 1024):
+            total += len(chunk)
+            if total > _MAX_RESPONSE_BYTES:
+                response.release()
+                raise EcoleDirecteException(
+                    path=path,
+                    message=f"Réponse trop volumineuse (> {_MAX_RESPONSE_BYTES} octets).",
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
 
     @staticmethod
     async def check_response(
@@ -452,10 +496,11 @@ class EDClient:
         bypassMFA: bool = False,
     ) -> Any:
         """Check the response and return its parsed payload once."""
+        raw = await EDClient._read_body(response, path)
         try:
-            result = await response.json(content_type=None)
-        except JSONDecodeError as error:
-            result = await response.text()
+            result: Any = json.loads(raw)
+        except (JSONDecodeError, UnicodeDecodeError) as error:
+            result = raw.decode("utf-8", "replace")
 
             if response.status >= 500 and response.status < 600:
                 raise ServiceUnavailableException(
@@ -485,6 +530,11 @@ class EDClient:
                     status=response.status,
                     message=message,
                 )
+
+        if not isinstance(result, dict):
+            raise EcoleDirecteException(
+                path=path, params=params, payload=payload, message=result
+            )
 
         if code := result.get("code"):
             if code == ED_OK:
@@ -542,7 +592,7 @@ class EDClient:
         )
 
     def encodeString(self, string: str) -> str:
-        return quote(string, safe="~()*!.'%\\").replace("\\", "\\\\")
+        return quote(string, safe="~()*!.'\\").replace("\\", "\\\\")
 
     def encodeBody(
         self, dictionnary: Mapping[str, Any], isRecursive: bool = False
@@ -853,6 +903,7 @@ class EDClient:
             params={"verbe": "post", "v": self.api_version},
             data=f'data={{"idUser": {target_id_login}, "uuid": ""}}',
             timeout=ClientTimeout(total=120),
+            allow_redirects=False,
         )
         json_resp = await response.json(content_type=None)
         new_token = response.headers.get("x-token")
@@ -1102,37 +1153,59 @@ class EDClient:
                 "leTypeDeFichier": file_type
             },
             data="data={ \"forceDownload\": 0, \"idEtab\": 0}",
+            allow_redirects=False,
         )
 
         return response.content
 
     @staticmethod
-    def _payload_verbe(payload: Any | None) -> str | None:
-        """Return the ``verbe`` carried by a ``data=`` payload, if any.
+    def _find_verbes(value: Any) -> list[str]:
+        """Return every value stored under a ``verbe`` key, ignoring case."""
+        found: list[str] = []
+        if isinstance(value, Mapping):
+            for key, item in value.items():
+                if str(key).lower() == "verbe":
+                    found.append(str(item))
+                else:
+                    found.extend(EDClient._find_verbes(item))
+        elif isinstance(value, list):
+            for item in value:
+                found.extend(EDClient._find_verbes(item))
+        return found
 
-        A payload that cannot be parsed but mentions ``verbe`` is reported as
-        unreadable, so the caller refuses it instead of guessing.
-        """
+    @staticmethod
+    def _payload_verbes(payload: Any | None) -> list[str]:
+        """Return every ``verbe`` found in a payload, form fields included."""
         if payload is None:
-            return None
+            return []
         if isinstance(payload, Mapping):
-            value = payload.get("verbe")
-            return None if value is None else str(value)
+            return EDClient._find_verbes(payload)
         if isinstance(payload, bytes | bytearray):
             candidate = bytes(payload).decode("utf-8", "replace")
+        elif isinstance(payload, str):
+            candidate = payload
         else:
-            candidate = str(payload)
+            return ["<objet attendu>"]
         candidate = candidate.strip()
-        if candidate.startswith("data="):
-            candidate = candidate[len("data="):].strip()
+
+        verbes: list[str] = []
+        form = parse_qs(candidate, keep_blank_values=True)
+        for key, values in form.items():
+            if key.lower() == "verbe":
+                verbes.extend(values)
+        raw_json = form.get("data", [candidate])[0]
+        if raw_json.startswith("data="):
+            raw_json = raw_json[len("data="):].strip()
         try:
-            parsed = json.loads(candidate)
+            parsed: Any = json.loads(raw_json)
         except JSONDecodeError:
-            return "<illisible>" if '"verbe"' in candidate.lower() else None
-        if isinstance(parsed, Mapping):
-            value = parsed.get("verbe")
-            return None if value is None else str(value)
-        return None
+            if '"verbe"' in candidate.lower():
+                verbes.append("<illisible>")
+            return verbes
+        if not isinstance(parsed, Mapping):
+            return ["<objet attendu>"]
+        verbes.extend(EDClient._find_verbes(parsed))
+        return verbes
 
     def _enforce_read_only(
         self,
@@ -1140,19 +1213,24 @@ class EDClient:
         path: str,
         payload: Any | None = None,
     ) -> None:
-        """Refuse toute requête non-GET quand le client est en lecture seule.
-
-        Le verbe est contrôlé dans les paramètres **et** dans le corps JSON :
-        un ``verbe`` glissé dans ``data=`` ne contourne pas la lecture seule.
-        """
+        """Refuse toute requête non-GET quand le client est en lecture seule."""
         if not self.read_only:
             return
-        verbes = [str((params or {}).get("verbe", "get"))]
-        body_verbe = self._payload_verbe(payload)
-        if body_verbe is not None:
-            verbes.append(body_verbe)
+        normalized = posixpath.normpath("/" + unquote(path).lstrip("/")).lower()
+        if normalized.startswith(_READ_ONLY_DENIED_PATH_PREFIXES):
+            raise ReadOnlyViolation(
+                path=path,
+                message="Mode lecture seule : route d'authentification ou de "
+                "transfert refusée.",
+            )
+        verbes = [
+            str(value)
+            for key, value in (params or {}).items()
+            if str(key).lower() == "verbe"
+        ]
+        verbes.extend(self._payload_verbes(payload))
         for verbe in verbes:
-            if verbe.lower() not in {"get", "list"}:
+            if verbe.lower() not in _READ_ONLY_VERBES:
                 raise ReadOnlyViolation(
                     path=path,
                     message=f"Mode lecture seule : verbe '{verbe}' refusé.",
@@ -1196,6 +1274,7 @@ class EDClient:
             params=params,
             data=payload,
             timeout=ClientTimeout(total=self.timeout),
+            allow_redirects=False,
         )
         result = await self.check_response(
             response=response,
@@ -1230,7 +1309,7 @@ class EDClient:
                 {
                     key: value
                     for key, value in extra_params.items()
-                    if key not in {"verbe", "v"}
+                    if str(key).lower() not in {"verbe", "v"}
                 }
             )
         # Toujours un GET, même si un appelant tente de surcharger le verbe.
@@ -1242,6 +1321,7 @@ class EDClient:
             params=params,
             data='data={ "forceDownload": 0, "idEtab": 0}',
             timeout=ClientTimeout(total=self.timeout),
+            allow_redirects=False,
         )
         self._capture_tokens(response)
         if response.status >= 400:
@@ -1257,11 +1337,25 @@ class EDClient:
                 message="Réponse JSON inattendue au lieu d'un fichier.",
             )
 
+        length = response.headers.get("Content-Length")
+        if (
+            max_bytes is not None
+            and isinstance(length, str)
+            and length.isdigit()
+            and int(length) > max_bytes
+        ):
+            response.release()
+            raise EcoleDirecteException(
+                path="/telechargement.awp",
+                message=f"Fichier trop volumineux (> {max_bytes} octets).",
+            )
+
         chunks: list[bytes] = []
         total = 0
         async for chunk in response.content.iter_chunked(64 * 1024):
             total += len(chunk)
             if max_bytes is not None and total > max_bytes:
+                response.release()
                 raise EcoleDirecteException(
                     path="/telechargement.awp",
                     message=f"Fichier trop volumineux (> {max_bytes} octets).",

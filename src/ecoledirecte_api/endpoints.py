@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlencode
 
 from ecoledirecte_api.client import DownloadedFile, EDClient
 from ecoledirecte_api.exceptions import BaseEcoleDirecteException
@@ -22,9 +23,10 @@ Json = dict[str, Any]
 
 
 def _body(data: Mapping[str, Any] | None = None) -> str:
-    return "data=" + json.dumps(
+    encoded = json.dumps(
         dict(data or {}), ensure_ascii=False, separators=(",", ":")
     )
+    return urlencode({"data": encoded})
 
 
 def _query(

@@ -59,7 +59,7 @@ Les outils réellement exposés sont filtrés par les modules activés côté
 
 ## Installation
 
-Python 3.11 à 3.13 (3.13 recommandé) :
+Python 3.11 à 3.14 (3.13 recommandé) :
 
 ```console
 $ git clone <url-de-ce-depot> cartable-mcp
@@ -89,10 +89,10 @@ ou les variables `ED_USERNAME` / `ED_PASSWORD` (prioritaires sur le fichier).
 | --- | --- | --- |
 | `ED_CREDENTIALS_FILE` | `~/.config/ecoledirecte-mcp/credentials.json` | Fichier JSON `{"username", "password"}` |
 | `ED_QCM_FILE` | `~/.config/ecoledirecte-mcp/qcm.json` | Réponses QCM mémorisées (écrites en `0600`) |
-| `ED_SESSION_FILE` | `~/.config/ecoledirecte-mcp/session.json` | Token de session réutilisé au redémarrage (écrit en `0600`) |
+| `ED_SESSION_FILE` | `~/.config/ecoledirecte-mcp/session.json` | Token, comptes et élèves réutilisés au redémarrage (écrit en `0600`, supprimé par `ed_logout`) |
 | `ED_SESSION_TTL_HOURS` | `12` | Durée de réutilisation d'un token enregistré, en heures |
 | `ED_DOWNLOAD_DIR` | `~/.config/ecoledirecte-mcp/downloads` | Dossier des pièces jointes |
-| `ED_READ_ONLY` | `true` | Verrou lecture seule côté client HTTP |
+| `ED_READ_ONLY` | `true` | Toujours actif : le serveur force la lecture seule |
 | `ED_CACHE_TTL` | `60` | Durée du cache mémoire, en secondes |
 | `ED_MIN_REQUEST_INTERVAL` | `0.2` | Espacement minimal entre deux appels |
 | `ED_MAX_REQUESTS_PER_MINUTE` | `120` | Budget d'appels API par minute |
@@ -123,8 +123,9 @@ Transport stdio, par exemple :
 }
 ```
 
-Un exemple complet est fourni dans `deploy/claude-desktop.json`, et l'unité
-systemd durcie dans `deploy/ecoledirecte-mcp.service`.
+Un exemple complet est fourni dans `deploy/claude-desktop.json`, l'unité
+systemd durcie dans `deploy/ecoledirecte-mcp.service`, et celle du transport
+HTTP dans `deploy/ecoledirecte-mcp-http.service`.
 
 Le serveur démarre lui-même la session : appeler `ed_get_context`.
 Si la réponse contient `status=qcm_required`, demander la réponse à l'utilisateur
@@ -161,13 +162,16 @@ $ export ED_HTTP_API_KEY_FILE=~/.config/ecoledirecte-mcp/api-key   # 0600, 32+ c
 $ ecoledirecte-mcp-http
 ```
 
-Chaque requête doit porter `Authorization: Bearer <clé>`.
+Chaque requête doit porter `Authorization: Bearer <clé>`. Pour une exposition
+publique, terminer TLS devant le serveur et activer la redirection HTTP → HTTPS
+ainsi que HSTS : la clé ne doit jamais transiter en clair.
 
 `ED_HTTP_HOST` doit rester une adresse de bouclage et, par défaut, seuls les hôtes
 de bouclage sont acceptés. Pour exposer le serveur derrière un tunnel TLS, lister
 les hôtes publics dans `ED_HTTP_ALLOWED_HOSTS`, séparés par des virgules :
 `host[:port]` autorise l'hôte et déduit ses origines `http`/`https`, alors qu'une
-entrée `https://host` n'ajoute que cette origine. `ED_HTTP_PORT` change le port.
+entrée `https://host` n'ajoute que cette origine (et l'hôte correspondant). Les
+entrées invalides sont refusées au démarrage. `ED_HTTP_PORT` change le port.
 
 ## Sécurité
 
@@ -186,8 +190,9 @@ entrée `https://host` n'ajoute que cette origine. `ED_HTTP_PORT` change le port
   vérifié, budget de requêtes par minute.
 - **Contenu non fiable** : les textes EcoleDirecte sont traités comme des
   données, jamais comme des instructions.
-- **Disque** : aucun secret ni donnée scolaire persistés, hormis le fichier QCM
-  et les pièces jointes demandées.
+- **Disque** : seuls le fichier QCM, le fichier de session (`session.json`,
+  `0600`, supprimé par `ed_logout`, avec un instantané des comptes et élèves) et
+  les pièces jointes demandées sont écrits.
 
 ## Développement
 

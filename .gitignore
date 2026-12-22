@@ -161,9 +161,10 @@ dmypy.json
 *.iws
 mytest.py
 qcm.json
+session.json
+session.json.tmp
 
 # Local secrets and agent metadata
-.freebuff/
 credentials.json
 api-key
 .env.*

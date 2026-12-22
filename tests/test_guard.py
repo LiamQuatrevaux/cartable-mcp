@@ -5,7 +5,7 @@ import asyncio
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
-from ecoledirecte_api.exceptions import EcoleDirecteException
+from ecoledirecte_api.exceptions import EcoleDirecteException, LoginException
 from ecoledirecte_mcp.guard import as_tool_error, guard
 from ecoledirecte_mcp.session import AuthRequired
 
@@ -47,6 +47,19 @@ def test_api_errors_keep_path_and_status() -> None:
     assert isinstance(translated, ToolError)
     assert "/eleves/1/notes.awp" in str(translated)
     assert "500" in str(translated)
+
+
+def test_login_errors_are_redacted_and_translated() -> None:
+    translated = as_tool_error(
+        LoginException(
+            path="/login.awp",
+            payload='data={"motdepasse":"pa\'ssword"}',
+        )
+    )
+
+    assert translated is not None
+    assert "pa'ssword" not in str(translated)
+    assert "***" in str(translated)
 
 
 def test_exception_group_keeps_the_real_message() -> None:

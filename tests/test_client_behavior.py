@@ -1,4 +1,5 @@
 import asyncio
+import json
 from json import JSONDecodeError
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
@@ -18,6 +19,15 @@ from ecoledirecte_api.exceptions import (
 )
 
 
+class _FakeContent:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    async def iter_chunked(self, size: int) -> Any:
+        for start in range(0, len(self._data), size):
+            yield self._data[start : start + size]
+
+
 def make_response(
     json_result: Any = None,
     *,
@@ -25,7 +35,14 @@ def make_response(
     json_error: Exception | None = None,
     text: str = "",
 ) -> Mock:
-    response = Mock(status=status)
+    raw = (
+        text.encode("utf-8")
+        if json_error is not None
+        else json.dumps(json_result).encode("utf-8")
+    )
+    response = Mock(status=status, headers={})
+    response.content = _FakeContent(raw)
+    response.release = Mock()
     if json_error is not None:
         response.json = AsyncMock(side_effect=json_error)
     else:
@@ -77,6 +94,7 @@ async def test_get_gtk_stores_cookie_in_session_headers():
         params={"v": client.api_version, "gtk": 1},
         data=None,
         timeout=ClientTimeout(total=120),
+        allow_redirects=False,
     )
     assert client._session.headers["x-gtk"] == "gtk-cookie"
 
@@ -100,7 +118,12 @@ async def test_get_token_updates_session_authentication_state():
     client._session.post = AsyncMock(return_value=response)
     client._session.cookie_jar = object()
 
-    with patch.object(EDClient, "check_response", new_callable=AsyncMock):
+    with patch.object(
+        EDClient,
+        "check_response",
+        new_callable=AsyncMock,
+        return_value={"code": ED_OK},
+    ):
         result = await client.__get_token__("encoded-payload")
 
     assert result == {"code": ED_OK}
@@ -230,6 +253,7 @@ async def test_post_logs_in_when_needed_and_decodes_response():
         params={"verbe": "get"},
         data="data={}",
         timeout=ClientTimeout(total=45.0),
+        allow_redirects=False,
     )
     assert result == {"code": ED_OK, "data": ["value"]}
 
@@ -253,6 +277,51 @@ async def test_homeworks_retries_login_error_then_returns_response():
 
     assert mock_post.await_count == 2
     mock_freshlogin.assert_awaited_once_with()
+
+
+def test_login_works_against_a_real_aiohttp_server() -> None:
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    async def gtk_handler(request: web.Request) -> web.Response:
+        response = web.json_response({"code": 200, "data": {}})
+        response.set_cookie("GTK", "gtk-value")
+        return response
+
+    async def login_handler(request: web.Request) -> web.Response:
+        body = await request.text()
+        assert "identifiant" in body
+        return web.json_response(
+            {"code": 200, "data": {"accounts": []}},
+            headers={"x-token": "token-123"},
+        )
+
+    async def scenario() -> None:
+        app = web.Application()
+        app.router.add_get("/login.awp", gtk_handler)
+        app.router.add_post("/login.awp", login_handler)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            port = server.port
+            assert port is not None
+            client = EDClient(
+                "eleve",
+                "secret",
+                {},
+                server_endpoint=f"http://localhost:{port}",
+                read_only=True,
+            )
+            try:
+                result = await client.login()
+            finally:
+                await client.close()
+            assert result["code"] == 200
+            assert client.token == "token-123"
+        finally:
+            await server.close()
+
+    asyncio.run(scenario())
 
 
 def test_encode_string_percent_encodes_credentials():

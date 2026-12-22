@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._ ()\-]+")
+_MAX_DOWNLOAD_FILES = 1000
+_MAX_DOWNLOAD_TOTAL_BYTES = 512 * 1024 * 1024
 _SUFFIXES = {
     "application/pdf": ".pdf",
     "image/jpeg": ".jpg",
@@ -49,13 +51,26 @@ def save_download(
     fallback: str = "fichier",
 ) -> dict[str, Any]:
     """Write ``content`` and return a path/size descriptor."""
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        directory.chmod(0o700)
-    except OSError:  # pragma: no cover - exotic filesystems
-        pass
+    if not directory.exists():
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            directory.chmod(0o700)
+        except OSError:  # pragma: no cover - exotic filesystems
+            pass
 
     root = directory.resolve()
+    existing = [item for item in root.iterdir() if item.is_file()]
+    total = 0
+    for item in existing:
+        try:
+            total += item.stat().st_size
+        except OSError:
+            continue
+    if (
+        len(existing) >= _MAX_DOWNLOAD_FILES
+        or total + len(content) > _MAX_DOWNLOAD_TOTAL_BYTES
+    ):
+        raise ValueError(f"Quota de téléchargements atteint dans {root}.")
     name = _safe_name(filename or "", content_type, fallback)
     path = (root / name).resolve()
     if path.parent != root:
