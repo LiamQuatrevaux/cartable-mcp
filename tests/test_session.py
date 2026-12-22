@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Any, cast
 
@@ -73,10 +74,11 @@ def test_resolve_student_logs_in_when_students_unknown(tmp_path, monkeypatch):
     assert asyncio.run(session.resolve_student(None)) == "1234"
     assert calls == [1]
 
-    # Un identifiant explicite ne déclenche aucune connexion.
+    # Un identifiant explicite est vérifié après connexion.
     session._students = []
-    assert asyncio.run(session.resolve_student("4321")) == "4321"
-    assert calls == [1]
+    with pytest.raises(ValueError, match="Élève inconnu"):
+        asyncio.run(session.resolve_student("4321"))
+    assert calls == [1, 1]
 
 
 def test_default_year_uses_account_metadata(tmp_path):
@@ -408,6 +410,69 @@ def test_run_does_not_retry_other_errors(
 
     with pytest.raises(LoginException, match="bloqué"):
         asyncio.run(session.run(call))
+
+
+def test_permissive_session_file_is_removed(tmp_path: Path) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX permissions only")
+    path = _write_session(tmp_path)
+    path.chmod(0o644)
+
+    assert load_session(path) is None
+    assert not path.exists()
+
+
+def test_non_finite_session_timestamp_is_rejected(tmp_path: Path) -> None:
+    path = _write_session(tmp_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["saved_at"] = float("nan")
+    path.write_text(json.dumps(data, allow_nan=True), encoding="utf-8")
+    path.chmod(0o600)
+
+    assert load_session(path) is None
+
+
+def test_restored_session_without_metadata_is_discarded(tmp_path: Path) -> None:
+    path = _write_session(tmp_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["accounts"] = []
+    data["students"] = []
+    data["student_id"] = None
+    path.write_text(json.dumps(data), encoding="utf-8")
+    path.chmod(0o600)
+    session = make_session(tmp_path)
+
+    assert asyncio.run(session._restore_locked()) is False
+    assert not path.exists()
+    assert session._client is None
+
+
+def test_restored_session_drops_invalid_student_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "session.json"
+    save_session(
+        path,
+        {
+            "username_hash": hash_username("eleve"),
+            "token": "jeton-abc",
+            "token_2fa": None,
+            "cn": None,
+            "cv": None,
+            "student_id": "../evil",
+            "current_id_login": 7,
+            "accounts": [{"id": "1234", "idLogin": 7}],
+            "students": [{"id": "../evil"}, {"id": "1234"}],
+        },
+    )
+    session = make_session(tmp_path)
+
+    async def no_login() -> dict[str, Any]:
+        raise AssertionError("aucun login ne doit être tenté")
+
+    monkeypatch.setattr(session, "_login_locked", no_login)
+
+    assert asyncio.run(session.resolve_student(None)) == "1234"
 
 
 def test_select_account_keeps_session_when_api_refuses(

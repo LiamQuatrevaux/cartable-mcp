@@ -33,6 +33,16 @@ def test_cache_is_bounded(monkeypatch):
     assert cache.get("c") == 3
 
 
+def test_cache_is_bounded_by_bytes(monkeypatch):
+    monkeypatch.setattr(cache_module.time, "monotonic", lambda: 1.0)
+    cache = TTLCache(max_entries=10, max_bytes=20)
+    cache.set("a", "x" * 10)
+    cache.set("b", "y" * 10)
+    cache.set("c", "z" * 10)
+
+    assert cache.stats()["bytes"] <= 20
+
+
 def test_clear_with_prefix():
     cache = TTLCache()
     cache.set("notes|1", 1)

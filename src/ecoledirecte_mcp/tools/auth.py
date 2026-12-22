@@ -21,6 +21,7 @@ from ecoledirecte_api.exceptions import (
 
 from ..runtime import get_session
 from ..session import AuthRequired, SessionLimitError
+from ..validation import require_text
 from ._common import challenge_response, resolve_student
 
 
@@ -70,6 +71,7 @@ def register(server: MCPServer) -> None:
         ),
     )
     async def ed_submit_qcm(answer: str) -> dict[str, Any]:
+        answer = require_text(answer, "answer", 500)
         session = get_session()
         try:
             return {"status": "authenticated", **await session.submit_qcm(answer)}

@@ -9,6 +9,7 @@ User=pi
 WorkingDirectory=/opt/ecoledirecte
 Environment=ED_CREDENTIALS_FILE=/etc/ecoledirecte-mcp/credentials.json
 Environment=ED_QCM_FILE=/var/lib/ecoledirecte-mcp/qcm.json
+Environment=ED_SESSION_FILE=/var/lib/ecoledirecte-mcp/session.json
 Environment=ED_DOWNLOAD_DIR=/var/lib/ecoledirecte-mcp/downloads
 Environment=ED_READ_ONLY=true
 Environment=ED_MAX_DOWNLOAD_MB=25
@@ -17,10 +18,21 @@ StateDirectory=ecoledirecte-mcp
 ExecStart=/opt/ecoledirecte/.venv/bin/ecoledirecte-mcp
 Restart=on-failure
 RestartSec=5
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectSystem=strict
-ProtectHome=read-only
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
 ReadWritePaths=/var/lib/ecoledirecte-mcp
 MemoryMax=256M
 TasksMax=32

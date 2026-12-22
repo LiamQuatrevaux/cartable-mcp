@@ -1,6 +1,7 @@
 import json
 from typing import Any
 from unittest.mock import AsyncMock, Mock
+from urllib.parse import parse_qs
 
 import pytest
 
@@ -17,8 +18,9 @@ def make_client() -> Mock:
 
 def body_of(call: Any) -> dict[str, Any]:
     payload: str = call.kwargs["payload"]
-    assert payload.startswith("data=")
-    body: dict[str, Any] = json.loads(payload.removeprefix("data="))
+    fields = parse_qs(payload, keep_blank_values=True)
+    assert set(fields) == {"data"}
+    body: dict[str, Any] = json.loads(fields["data"][0])
     return body
 
 

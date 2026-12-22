@@ -1,20 +1,37 @@
 # SPDX-FileCopyrightText: 2025 Giga77
 # SPDX-FileCopyrightText: 2026 LiamQuatrevaux
 # SPDX-License-Identifier: LGPL-3.0-or-later
-#
 
 import re
 from typing import Any
 
+_SECRET_KEY = (
+    r"(?:motdepasse|password|passwd|pwd|identifiant|username|"
+    r"access[_-]?token|token[_-]?2fa|token|socketToken|2FA-Token|x-token|"
+    r"authorization|cookie(?:s)?|cn|cv|choix)"
+)
 _SECRET_RE = re.compile(
-    r"""(['"]?(?:motdepasse|password|access[_-]?token|token|socketToken|2FA-Token|x-token)['"]?\s*[:=]\s*)(['"]?)([^'\",}\s]+)(\2)""",
+    r"""(?<![A-Za-z0-9_-])(?P<key>['"]?"""
+    + _SECRET_KEY
+    + r"""['"]?\s*[:=]\s*(?:Bearer\s+)?)(?P<value>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}\]]+)""",
     re.IGNORECASE,
 )
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+(?!\*\*\*)[A-Za-z0-9._~+/=-]+")
+
+
+def _mask_secret(match: re.Match[str]) -> str:
+    """Keep the quotes of a matched secret while masking its value."""
+    value = match.group("value")
+    quote = value[0] if value[:1] in {"'", '"'} else ""
+    if quote and value.endswith(quote) and len(value) >= 2:
+        return f"{match.group('key')}{quote}***{quote}"
+    return f"{match.group('key')}***"
 
 
 def _redact(value: object) -> str:
     """Remove credential values from anything that may be surfaced."""
-    return _SECRET_RE.sub(r"\1\2***\4", str(value))
+    masked = _BEARER_RE.sub("Bearer ***", str(value))
+    return _SECRET_RE.sub(_mask_secret, masked)
 
 
 class BaseEcoleDirecteException(Exception):

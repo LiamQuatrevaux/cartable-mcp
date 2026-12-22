@@ -52,6 +52,16 @@ async def test_all_domains_register(server):
 
 
 @pytest.mark.asyncio
+async def test_tools_declare_side_effects(server):
+    tools = {tool.name: tool for tool in await server.list_tools()}
+
+    assert tools["ed_get_profile"].annotations.read_only_hint is True
+    assert tools["ed_login"].annotations.read_only_hint is False
+    assert tools["ed_get_message"].annotations.read_only_hint is False
+    assert tools["ed_download_document"].annotations.read_only_hint is False
+
+
+@pytest.mark.asyncio
 async def test_tools_are_prefixed_and_documented(server):
     for tool in await server.list_tools():
         assert tool.name.startswith("ed_")

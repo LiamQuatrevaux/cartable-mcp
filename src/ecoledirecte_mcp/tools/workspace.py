@@ -106,6 +106,7 @@ def register(server: MCPServer) -> None:
         description="Post-its d'un espace de travail (contenu décodé).",
     )
     async def ed_list_workspace_postits(espace_id: str) -> Any:
+        espace_id = require_numeric_id(espace_id, "espace_id")
         return clean(
             await cached(
                 f"postits|{espace_id}", WORKSPACE_TTL, ep.get_postits, espace_id

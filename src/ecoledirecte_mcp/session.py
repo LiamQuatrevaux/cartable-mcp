@@ -64,6 +64,7 @@ class EdSession:
         self._last_request = 0.0
         self._request_times: deque[float] = deque()
         self._request_count = 0
+        self._generation = 0
         self._last_latency_ms: float | None = None
         self._saved_token: str | None = None
         self._qcm = load_qcm(settings.qcm_file)
@@ -119,7 +120,6 @@ class EdSession:
                 "max_requests_per_minute": self.settings.max_requests_per_minute,
                 "request_timeout_s": self.settings.request_timeout,
             },
-            "download_dir": str(self.settings.download_dir),
         }
 
     # -- authentication ---------------------------------------------------
@@ -140,7 +140,7 @@ class EdSession:
         client = EDClient(
             username,
             password,
-            self._qcm,
+            dict(self._qcm),
             server_endpoint=self.settings.api_url,
             api_version=self.settings.api_version,
             read_only=True,
@@ -179,10 +179,32 @@ class EdSession:
             cn=stored["cn"],
             cv=stored["cv"],
         )
+        students: list[dict[str, Any]] = []
+        for student in stored["students"]:
+            try:
+                require_numeric_id(str(student.get("id")), "student_id")
+            except ValueError:
+                continue
+            students.append(student)
+        if not students and not stored["accounts"]:
+            clear_session(path)
+            return False
         self._client = client
         self._accounts = stored["accounts"]
-        self._students = stored["students"]
-        self._student_id = stored["student_id"]
+        self._students = students
+        known_ids = {str(student["id"]) for student in students}
+        restored_id: str | None = None
+        raw_student_id = stored["student_id"]
+        if raw_student_id is not None:
+            try:
+                candidate = require_numeric_id(str(raw_student_id), "student_id")
+            except ValueError:
+                candidate = ""
+            if candidate in known_ids:
+                restored_id = candidate
+        if restored_id is None and students:
+            restored_id = str(students[0]["id"])
+        self._student_id = restored_id
         self._current_id_login = stored["current_id_login"]
         self._saved_token = stored["token"]
         LOGGER.info("Session réutilisée depuis %s (sans nouvel identifiant).", path)
@@ -246,6 +268,8 @@ class EdSession:
 
         client = self._build_client(username, password)
 
+        await self._throttle()
+        started = time.perf_counter()
         try:
             payload = await client.login()
         except QCMChallengeRequired:
@@ -261,6 +285,11 @@ class EdSession:
                     "attends quelques minutes avant de rappeler ed_login."
                 ) from exc
             raise
+        finally:
+            self._last_request = time.monotonic()
+            self._request_times.append(self._last_request)
+            self._request_count += 1
+            self._last_latency_ms = round((time.perf_counter() - started) * 1000, 1)
 
         if not isinstance(payload, dict):
             await client.close()
@@ -339,21 +368,23 @@ class EdSession:
 
     async def logout(self) -> None:
         """Close the HTTP session and forget in-memory authentication."""
-        async with self._login_lock:
-            client = self._client
-            self._client = None
-            if client is not None:
-                await client.close()
-        self._accounts = []
-        self._students = []
-        self._student_id = None
-        self._current_id_login = None
-        self._pending = None
-        self._cache.clear()
-        self._key_locks.clear()
-        self._saved_token = None
-        if self.settings.session_file is not None:
-            clear_session(self.settings.session_file)
+        async with self._api_lock:
+            async with self._login_lock:
+                client = self._client
+                self._client = None
+                if client is not None:
+                    await client.close()
+            self._generation += 1
+            self._accounts = []
+            self._students = []
+            self._student_id = None
+            self._current_id_login = None
+            self._pending = None
+            self._cache.clear()
+            self._key_locks.clear()
+            self._saved_token = None
+            if self.settings.session_file is not None:
+                clear_session(self.settings.session_file)
 
     async def select_account(self, id_login: int) -> dict[str, Any]:
         """Switch the API token to another account of the same login."""
@@ -362,16 +393,18 @@ class EdSession:
         )
         if account is None:
             raise ValueError(f"Compte inconnu : {id_login}.")
-        client = await self.client()
         async with self._api_lock:
+            client = await self.client()
             await client.switch_account(id_login)
-        self._current_id_login = id_login
-        students = _collect_students([account])
-        if students:
-            self._student_id = students[0]["id"]
-        self._cache.clear()
-        self._persist_session()
-        return self._login_summary()
+            self._current_id_login = id_login
+            students = _collect_students([account])
+            if students:
+                self._student_id = students[0]["id"]
+            self._generation += 1
+            self._cache.clear()
+            self._key_locks.clear()
+            self._persist_session()
+            return self._login_summary()
 
     def _login_summary(self) -> dict[str, Any]:
         summary: dict[str, Any] = {
@@ -399,15 +432,17 @@ class EdSession:
         they are already known. Without an explicit id the session logs in on
         first use, so the student list is known again after a restart.
         """
-        if student_id is None and not self._students:
-            await self.client()
-        known = {student["id"]: student for student in self._students}
+        candidate: str | None = None
         if student_id is not None:
             candidate = require_numeric_id(str(student_id), "student_id")
-            if known and candidate not in known:
+        if not self._students:
+            await self.client()
+        known = {student["id"]: student for student in self._students}
+        if candidate is not None:
+            if candidate not in known:
                 raise ValueError(
                     "Élève inconnu pour ce compte. Identifiants disponibles : "
-                    + ", ".join(sorted(known))
+                    + (", ".join(sorted(known)) if known else "aucun")
                 )
             return candidate
         if self._student_id is None:
@@ -421,7 +456,7 @@ class EdSession:
             raise AuthRequired(
                 "Aucun élève associé au compte. Appelle ed_login d'abord."
             )
-        return self._student_id
+        return require_numeric_id(str(self._student_id), "student_id")
 
     def _account_year(self, account: dict[str, Any]) -> str:
         """Return a usable school year for one account."""
@@ -474,8 +509,8 @@ class EdSession:
         and the call is retried once, so a stale token never surfaces as an
         error to the user.
         """
-        client = await self.client()
         async with self._api_lock:
+            client = await self.client()
             try:
                 return await self._invoke(client, func, args, kwargs)
             except LoginException as exc:
@@ -535,8 +570,10 @@ class EdSession:
                 cached = self._cache.get(key)
                 if cached is not None:
                     return cached
+                generation = self._generation
                 value = await self.run(func, *args, **kwargs)
-                self._cache.set(key, value, ttl)
+                if self._generation == generation:
+                    self._cache.set(key, value, ttl)
                 return value
         finally:
             if not lock.locked() and self._key_locks.get(key) is lock:
@@ -549,6 +586,8 @@ class EdSession:
 _INVALID_TOKEN_HINTS = (
     "token est invalide",
     "token is invalid",
+    "token est expiré",
+    "token is expired",
     "no active api session",
 )
 

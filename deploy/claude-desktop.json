@@ -5,6 +5,7 @@
       "env": {
         "ED_CREDENTIALS_FILE": "/etc/ecoledirecte-mcp/credentials.json",
         "ED_QCM_FILE": "/var/lib/ecoledirecte-mcp/qcm.json",
+        "ED_SESSION_FILE": "/var/lib/ecoledirecte-mcp/session.json",
         "ED_DOWNLOAD_DIR": "/var/lib/ecoledirecte-mcp/downloads",
         "ED_READ_ONLY": "true",
         "ED_MAX_DOWNLOAD_MB": "25",

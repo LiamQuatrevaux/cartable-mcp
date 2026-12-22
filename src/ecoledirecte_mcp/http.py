@@ -13,7 +13,9 @@ and forward requests; every request must still carry the private API key as
 from __future__ import annotations
 
 import hmac
+import logging
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -29,6 +31,10 @@ from .server import build_server
 
 _MAX_BODY = 1024 * 1024
 _API_KEY_MIN_LENGTH = 32
+_HOST_ENTRY_RE = re.compile(
+    r"^(?:[a-z0-9.-]+|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?$"
+)
+LOGGER = logging.getLogger(__name__)
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 _LOOPBACK_HOST_PATTERNS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
 _LOOPBACK_ORIGIN_PATTERNS = tuple(
@@ -48,20 +54,32 @@ class ApiKeyMiddleware:
     async def __call__(
         self, scope: Scope, receive: Receive, send: Send
     ) -> None:
-        if scope["type"] != "http":
+        if scope["type"] == "lifespan":
             await self.app(scope, receive, send)
+            return
+        if scope["type"] != "http":
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
             return
 
         headers = Headers(scope=scope)
-        authorization = headers.get("authorization", "")
+        values = headers.getlist("authorization")
+        authorization = values[0] if len(values) == 1 else ""
         scheme, _, candidate = authorization.partition(" ")
-        if scheme.lower() != "bearer" or not hmac.compare_digest(
-            candidate.encode("utf-8"), self._key
+        if (
+            len(values) != 1
+            or scheme.lower() != "bearer"
+            or not hmac.compare_digest(candidate.encode("utf-8"), self._key)
         ):
             response = JSONResponse(
                 {"error": "unauthorized"},
                 status_code=401,
-                headers={"WWW-Authenticate": "Bearer"},
+                headers={
+                    "WWW-Authenticate": "Bearer",
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "no-referrer",
+                },
             )
             await response(scope, receive, send)
             return
@@ -89,6 +107,11 @@ def load_api_key() -> str:
             raise ConfigError(f"Clé API HTTP illisible ({path}): {exc}") from exc
     else:
         key = os.environ.get("ED_HTTP_API_KEY", "").strip()
+        if key:
+            LOGGER.warning(
+                "ED_HTTP_API_KEY est défini dans l'environnement ; préfère "
+                "ED_HTTP_API_KEY_FILE (fichier 0600)."
+            )
 
     if len(key) < _API_KEY_MIN_LENGTH:
         raise ConfigError(
@@ -103,6 +126,26 @@ def _env_list(name: str) -> list[str]:
     return [item.strip() for item in os.environ.get(name, "").split(",") if item.strip()]
 
 
+def _normalize_host_entry(entry: str) -> str:
+    host = entry.strip().lower()
+    if not _HOST_ENTRY_RE.fullmatch(host):
+        raise ConfigError(
+            f"ED_HTTP_ALLOWED_HOSTS contient une entrée invalide : {entry!r}."
+        )
+    port = ""
+    if host.startswith("["):
+        rest = host[host.find("]") + 1 :]
+        if rest.startswith(":"):
+            port = rest[1:]
+    elif ":" in host:
+        port = host.rsplit(":", 1)[1]
+    if port and not 1 <= int(port) <= 65535:
+        raise ConfigError(
+            f"ED_HTTP_ALLOWED_HOSTS contient un port invalide : {entry!r}."
+        )
+    return host
+
+
 def _resolve_allowlist() -> tuple[list[str], list[str]]:
     """Return ``(allowed_hosts, allowed_origins)``.
 
@@ -115,13 +158,26 @@ def _resolve_allowlist() -> tuple[list[str], list[str]]:
 
     for entry in _env_list("ED_HTTP_ALLOWED_HOSTS"):
         if "://" not in entry:
-            hosts.append(entry)
-            origins.extend(f"{scheme}://{entry}" for scheme in ("https", "http"))
+            host = _normalize_host_entry(entry)
+            hosts.append(host)
+            origins.extend(f"{scheme}://{host}" for scheme in ("https", "http"))
             continue
-        origins.append(entry)
-        netloc = urlsplit(entry).netloc
-        if netloc:
-            hosts.append(netloc)
+        parsed = urlsplit(entry)
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in {"", "/"}
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ConfigError(
+                f"ED_HTTP_ALLOWED_HOSTS contient une entrée invalide : {entry!r}."
+            )
+        host = _normalize_host_entry(parsed.netloc)
+        origins.append(f"{parsed.scheme.lower()}://{host}")
+        hosts.append(host)
 
     return hosts, origins
 

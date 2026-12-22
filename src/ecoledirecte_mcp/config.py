@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import stat
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from ecoledirecte_api.const import APIURL, APIVERSION
 
@@ -55,9 +59,16 @@ def assert_private_file(path: Path, label: str) -> None:
     if os.name != "posix":
         return
     try:
-        mode = path.stat().st_mode & 0o777
+        info = path.lstat()
     except OSError:
         return
+    if stat.S_ISLNK(info.st_mode):
+        raise ConfigError(f"{label} ({path}) est un lien symbolique, refusé.")
+    if info.st_uid != os.getuid():
+        raise ConfigError(
+            f"{label} ({path}) n'appartient pas à l'utilisateur courant."
+        )
+    mode = info.st_mode & 0o777
     if mode & 0o077:
         raise ConfigError(
             f"{label} ({path}) est accessible aux autres utilisateurs "
@@ -66,6 +77,8 @@ def assert_private_file(path: Path, label: str) -> None:
 
 
 def _private_dir(path: Path) -> None:
+    if path.exists():
+        return
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         path.chmod(0o700)
@@ -73,12 +86,29 @@ def _private_dir(path: Path) -> None:
         pass
 
 
+def _validate_api_url(value: str) -> str:
+    """Require HTTPS, except on loopback for local tests and proxies."""
+    parsed = urlsplit(value)
+    if parsed.scheme == "https" and parsed.hostname:
+        return value.rstrip("/")
+    if parsed.scheme == "http" and parsed.hostname in {
+        "127.0.0.1",
+        "::1",
+        "localhost",
+    }:
+        return value.rstrip("/")
+    raise ConfigError(
+        "ED_API_URL doit utiliser https (http n'est accepté que sur la "
+        "boucle locale)."
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Runtime settings, all overridable through environment variables."""
 
-    username: str | None = None
-    password: str | None = None
+    username: str | None = field(default=None, repr=False)
+    password: str | None = field(default=None, repr=False)
     credentials_file: Path | None = None
     qcm_file: Path = field(default_factory=lambda: config_dir() / "qcm.json")
     session_file: Path | None = field(
@@ -137,7 +167,7 @@ class Settings:
             qcm_file=qcm_file,
             session_file=session_file,
             session_ttl=_env_float("ED_SESSION_TTL_HOURS", 12.0) * 3600.0,
-            api_url=os.environ.get("ED_API_URL", APIURL),
+            api_url=_validate_api_url(os.environ.get("ED_API_URL", APIURL)),
             api_version=os.environ.get("ED_API_VERSION", APIVERSION),
             read_only=_env_bool("ED_READ_ONLY", True),
             download_dir=download_dir,
@@ -200,13 +230,23 @@ def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
     """Write JSON atomically, creating the file directly as ``0600``."""
     _private_dir(path.parent)
     data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    temporary = path.with_name(path.name + ".tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "wb") as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, path)
+    descriptor, temporary_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+        raise
     try:
         path.chmod(0o600)  # resserre un fichier préexistant plus permissif
     except OSError:  # pragma: no cover - best effort on exotic filesystems
@@ -223,7 +263,11 @@ def load_session(path: Path) -> dict[str, Any] | None:
     try:
         assert_private_file(path, "Fichier de session")
         raw: Any = json.loads(path.read_text(encoding="utf-8"))
-    except (ConfigError, OSError, json.JSONDecodeError):
+    except ConfigError:
+        # Jeton potentiellement lisible par d'autres : on le retire.
+        clear_session(path)
+        return None
+    except (OSError, json.JSONDecodeError):
         return None
     if not isinstance(raw, dict) or raw.get("version") != SESSION_VERSION:
         return None
@@ -233,7 +277,13 @@ def load_session(path: Path) -> dict[str, Any] | None:
     username_hash = raw.get("username_hash")
     if not isinstance(token, str) or not token.strip():
         return None
-    if not isinstance(saved_at, int | float) or isinstance(saved_at, bool):
+    if (
+        not isinstance(saved_at, int | float)
+        or isinstance(saved_at, bool)
+        or not math.isfinite(saved_at)
+        or saved_at <= 0
+        or saved_at > time.time() + 300
+    ):
         return None
     if not isinstance(username_hash, str) or not username_hash:
         return None
@@ -276,7 +326,12 @@ def save_session(path: Path, payload: dict[str, Any]) -> None:
 
 def clear_session(path: Path) -> None:
     """Remove the persisted token, ignoring a missing file."""
-    for candidate in (path, path.with_name(path.name + ".tmp")):
+    candidates = [path, path.with_name(path.name + ".tmp")]
+    try:
+        candidates.extend(path.parent.glob(f".{path.name}.*.tmp"))
+    except OSError:
+        pass
+    for candidate in candidates:
         try:
             candidate.unlink()
         except OSError:
@@ -312,8 +367,9 @@ def save_qcm(path: Path, answers: dict[str, list[str]]) -> None:
     ``os.open`` applies the mode at creation time, so the answers are never
     readable by others, even for an instant, whatever the process umask.
     """
-    if not answers:
+    unique = {
+        question: values[:1] for question, values in answers.items() if len(values) == 1
+    }
+    if not unique:
         return
-    _write_private_json(
-        path, {question: values for question, values in answers.items() if values}
-    )
+    _write_private_json(path, unique)
